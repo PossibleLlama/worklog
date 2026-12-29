@@ -270,6 +270,9 @@ worklog export
 ```
 
 Export the existing repository's stored information to a file.
+With BoltDB, the export includes current worklogs and their recorded revisions.
+When upgrading an existing BoltDB database, the saved worklogs become the
+starting point for revision history.
 
 The primary purpose of this functionality is to allow for
 backups and to allow for transfer of data between repository

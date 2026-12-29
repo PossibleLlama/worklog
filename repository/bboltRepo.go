@@ -20,6 +20,11 @@ var filePath string
 
 type bboltRepo struct{}
 
+type bboltRevision struct {
+	Key  string `storm:"id"`
+	Work model.Work
+}
+
 // NewBBoltRepo initializes the repo with the given filepath
 func NewBBoltRepo(path string) WorklogRepository {
 	filePath = path
@@ -74,9 +79,38 @@ func (*bboltRepo) Save(wl *model.Work) error {
 		_ = db.Close()
 	}()
 
+	tx, err := db.Begin(true)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var current model.Work
+	switch err := tx.One("ID", wl.ID, &current); {
+	case err == nil:
+		if wl.Revision <= current.Revision {
+			return fmt.Errorf("worklog %q already has revision %d; cannot save revision %d",
+				wl.ID, current.Revision, wl.Revision)
+		}
+		revision := bboltRevision{
+			Key:  fmt.Sprintf("%s/%d", current.ID, current.Revision),
+			Work: current,
+		}
+		if err := tx.Save(&revision); err != nil {
+			return fmt.Errorf("archive previous worklog revision: %w", err)
+		}
+	case !errors.Is(err, storm.ErrNotFound):
+		return err
+	}
+
 	helpers.LogDebug("Saving file...", "save model - bolt")
-	if err := db.Save(wl); err != nil {
-		helpers.LogError(fmt.Sprintf("Error closing file: %s", err.Error()), "save model error - bolt")
+	if err := tx.Save(wl); err != nil {
+		helpers.LogError(fmt.Sprintf("Error saving worklog: %s", err.Error()), "save model error - bolt")
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 
@@ -158,8 +192,26 @@ func (*bboltRepo) GetAll() ([]*model.Work, error) {
 		_ = db.Close()
 	}()
 
-	err := db.All(&all)
-	return all, err
+	// Read current entries and archived revisions from the same snapshot.
+	tx, err := db.Begin(false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if err := tx.All(&all); err != nil && !errors.Is(err, storm.ErrNotFound) {
+		return nil, err
+	}
+	var revisions []bboltRevision
+	if err := tx.All(&revisions); err != nil && !errors.Is(err, storm.ErrNotFound) {
+		return nil, err
+	}
+	for _, revision := range revisions {
+		all = append(all, &revision.Work)
+	}
+	return all, nil
 }
 
 // Internal wrapped function to ensure all usages are aligned
